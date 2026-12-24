@@ -145,6 +145,12 @@ New-Item -ItemType Junction -Path "<vault>\.obsidian\plugins\eink-sync" -Target 
 
 ## Usage
 
+### Review a changed WiFi SSH key
+
+If sync reports a changed key, choose **Review key** in the warning or open **Settings → E-Ink Sync → Tablet IP address → Test & use**. No USB cable is required if WiFi SSH is already enabled.
+
+Check the address on your tablet and compare the new SHA-256 fingerprint with a trusted source. An unexpected change could mean another device is answering. Cancel if unsure. **Trust new key** allows the plugin to send your root password to the device presenting that exact key. A successful login and test command update only that WiFi address. Retry sync afterward.
+
 ### Extracting highlights
 
 Click the reMarkable icon in the sidebar to open the library view, then click the refresh button (top-right). This:

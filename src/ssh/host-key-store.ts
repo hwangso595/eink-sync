@@ -9,12 +9,12 @@
  *
  * Policy: pin and reject mismatches. On first sight we record the key. On a
  * change we notify the user and refuse before password authentication. A
- * legitimate reflash must be explicitly re-trusted by clearing that host pin.
+ * changed WiFi key requires explicit approval and an exact-key reconnect.
  *
  * Storage is a small JSON file in the plugin directory; no network calls.
  */
 
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { logger } from '../utils/logger';
 import { parseJson, stringRecord } from '../utils/json';
@@ -33,6 +33,11 @@ let mismatchHandler: HostKeyMismatchHandler | null = null;
 /** sha256 hex fingerprint of a raw host key buffer. */
 export function fingerprintFromKey(key: Buffer): string {
   return createHash('sha256').update(key).digest('hex');
+}
+
+/** Match the SHA-256 fingerprint displayed by OpenSSH. */
+export function displayFingerprint(hex: string): string {
+  return 'SHA256:' + Buffer.from(hex, 'hex').toString('base64').replace(/=+$/, '');
 }
 
 /**
@@ -57,16 +62,33 @@ export function initHostKeyStore(filePath: string, onMismatch?: HostKeyMismatchH
   }
 }
 
-function persist(): boolean {
+function persist(next: Record<string, string>): boolean {
   if (!storePath) return true;
+  const temporary = `${storePath}.${randomUUID()}.tmp`;
   try {
-    fs.writeFileSync(storePath, JSON.stringify(fingerprints, null, 2), 'utf-8');
+    // A failed write must leave the previous trusted keys intact on disk.
+    fs.writeFileSync(temporary, JSON.stringify(next, null, 2), { flag: 'wx', mode: 0o600 });
+    fs.renameSync(temporary, storePath);
     return true;
   } catch (err) {
+    try { fs.unlinkSync(temporary); } catch { /* No temporary file to remove. */ }
     const msg = err instanceof Error ? err.message : String(err);
     logger.warn(`Could not persist known-hosts store: ${msg}`);
     return false;
   }
+}
+
+/** Commit only the reviewed address, and only if its original pin still matches. */
+export function rememberVerifiedHostKey(
+  host: string,
+  previous: string | null,
+  fingerprint: string,
+): boolean {
+  if (!fingerprint || getPinnedHostFingerprint(host) !== previous) return false;
+  const next = { ...fingerprints, [host]: fingerprint };
+  if (!persist(next)) return false;
+  fingerprints = next;
+  return true;
 }
 
 /**
@@ -81,11 +103,7 @@ export function verifyHostKey(host: string, keyHash: string): boolean {
 
   if (!known) {
     // First time we've seen this host: pin it.
-    fingerprints[host] = keyHash;
-    if (!persist()) {
-      delete fingerprints[host];
-      return false;
-    }
+    if (!rememberVerifiedHostKey(host, null, keyHash)) return false;
     logger.info(`Pinned SSH host key for ${host} (${keyHash.slice(0, 16)}…)`);
     return true;
   }
@@ -95,11 +113,10 @@ export function verifyHostKey(host: string, keyHash: string): boolean {
   }
 
   // Key changed since we pinned it: refuse (possible MITM) rather than send
-  // credentials. Keep the original pin; a legit change (reflash) must be
-  // re-trusted via resetHostKey. Never silently re-pin.
+  // credentials. Keep the original pin until the user reviews the change.
   logger.warn(
     `SSH host key for ${host} changed (was ${known.slice(0, 16)}…, now ${keyHash.slice(0, 16)}…). ` +
-    `Refusing the connection. If you reflashed the tablet, remove the pinned key to re-trust it.`,
+    `Refusing the connection and keeping the saved key.`,
   );
   if (mismatchHandler) {
     try {
@@ -116,11 +133,17 @@ export function makeHostVerifier(host: string): (key: Buffer) => boolean {
   return (key: Buffer) => verifyHostKey(host, fingerprintFromKey(key));
 }
 
-/** Build a verifier that accepts only one already-authenticated host key. */
+/** Report a different key for review, but never accept it on this connection. */
 export function makeExactHostVerifier(
   expectedFingerprint: string,
+  onMismatch?: (presented: string) => void,
 ): (key: Buffer) => boolean {
-  return (key: Buffer) => fingerprintFromKey(key) === expectedFingerprint;
+  return (key: Buffer) => {
+    const presented = fingerprintFromKey(key);
+    if (presented === expectedFingerprint) return true;
+    onMismatch?.(presented);
+    return false;
+  };
 }
 
 /** Return the currently pinned fingerprint for a host, if one has been seen. */
@@ -139,23 +162,14 @@ export function rememberVerifiedHostAlias(
 ): boolean {
   const fingerprint = fingerprints[trustedHost];
   if (!fingerprint) return false;
-  const previous = fingerprints[verifiedAlias];
-  fingerprints[verifiedAlias] = fingerprint;
-  if (!persist()) {
-    if (previous === undefined) {
-      delete fingerprints[verifiedAlias];
-    } else {
-      fingerprints[verifiedAlias] = previous;
-    }
-    return false;
-  }
-  return true;
+  return rememberVerifiedHostKey(verifiedAlias, getPinnedHostFingerprint(verifiedAlias), fingerprint);
 }
 
 /** Remove the pinned key for a host (forces re-pin on next connect). Test/maintenance use. */
 export function resetHostKey(host: string): void {
-  delete fingerprints[host];
-  persist();
+  const next = { ...fingerprints };
+  delete next[host];
+  if (persist(next)) fingerprints = next;
 }
 
 /** Clear all in-memory state. Test-only. */

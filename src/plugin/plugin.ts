@@ -27,6 +27,7 @@ import {
   type SyncSource,
 } from './settings';
 import { ReMarkableBridgeSettingTab } from './settings-tab';
+import { confirmAction } from './confirmation-modal';
 import { SetupWizardModal } from './setup-wizard';
 import { ReMarkableLibraryView, LIBRARY_VIEW_TYPE } from './library-view';
 
@@ -41,7 +42,7 @@ import {
   type ConnectionTestResult,
   type ProgressCallback,
 } from '../ssh/connection-manager';
-import { initHostKeyStore } from '../ssh/host-key-store';
+import { displayFingerprint, initHostKeyStore } from '../ssh/host-key-store';
 
 // Sprint 2 imports
 import {
@@ -232,13 +233,7 @@ export default class ReMarkableBridgePlugin extends Plugin {
     // Initialise the SSH host-key store (TOFU) so the tablet's key is pinned
     // and key changes are surfaced to the user rather than silently trusted.
     initHostKeyStore(`${this.getPluginDir()}/known-hosts.json`, (host) => {
-      new Notice(
-        `E-Ink Sync: the SSH host key for ${host} changed, so the connection was ` +
-        `refused. If another device could be impersonating your tablet, do not ` +
-        `proceed. If you reflashed the tablet, remove ${host} from ` +
-        `known-hosts.json in the plugin folder to re-trust it.`,
-        15000,
-      );
+      this.showHostKeyWarning(host);
     });
 
     // Ensure folders exist
@@ -694,13 +689,54 @@ export default class ReMarkableBridgePlugin extends Plugin {
     );
   }
 
-  /** Test a manual/remembered WiFi endpoint before selecting or saving it. */
+  private showHostKeyWarning(host: string): void {
+    const message = `E-Ink Sync blocked the connection to ${host} because its SSH key changed.`;
+    if (host === USB_TABLET_IP) {
+      new Notice(`${message} Verify your tablet before removing the USB entry from known-hosts.json.`, 15000);
+      return;
+    }
+    const fragment = createFragment();
+    fragment.createEl('p', { text: message });
+    const review = fragment.createEl('button', { text: 'Review key' });
+    const notice = new Notice(fragment, 15000);
+    review.addEventListener('click', () => {
+      notice.hide();
+      if (this.settings.connectionMethod !== 'wifi' || this.settings.tabletIp !== host) {
+        new Notice('The selected connection changed. Check the tablet address in plugin settings.');
+        return;
+      }
+      // Reconnect on demand so a stale notification can never approve an old key.
+      void this.useVerifiedWifiAddress(host).then(
+        () => new Notice(`E-Ink Sync verified ${host}. You can sync again.`),
+        (err: unknown) => new Notice(err instanceof Error ? err.message : String(err), 8000),
+      );
+    });
+  }
+
+  /** Interactive only. Background sync must never open a trust dialog. */
   async useVerifiedWifiAddress(host: string): Promise<void> {
+    const address = host.trim();
     await verifyAndCommitWifiConnection(
       this.buildSSHConfig(),
       this.settings,
-      host.trim(),
+      address,
       () => this.saveSettings(),
+      undefined,
+      (expected, presented) => confirmAction(this.app, {
+        title: `Trust the new SSH key for ${address}?`,
+        message:
+          'A tablet update can change its key. Another device could also be using this address. ' +
+          'Check the IP on your tablet and compare the new fingerprint with a trusted copy. ' +
+          'Cancel if you’re unsure.\n\n' +
+          'Trusting this key allows E-Ink Sync to send your root password to this device. ' +
+          'A successful login updates only this WiFi address.',
+        details: [
+          { label: 'Saved fingerprint', value: displayFingerprint(expected) },
+          { label: 'New fingerprint', value: displayFingerprint(presented) },
+        ],
+        confirmText: 'Trust new key',
+        dangerous: true,
+      }),
     );
   }
 

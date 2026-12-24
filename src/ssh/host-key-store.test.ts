@@ -9,12 +9,14 @@ import * as path from 'path';
 import {
   initHostKeyStore,
   verifyHostKey,
+  displayFingerprint,
   fingerprintFromKey,
   resetHostKey,
   makeHostVerifier,
   makeExactHostVerifier,
   getPinnedHostFingerprint,
   rememberVerifiedHostAlias,
+  rememberVerifiedHostKey,
   _resetStoreForTests,
 } from './host-key-store';
 
@@ -101,9 +103,41 @@ describe('host-key-store', () => {
 
   it('exact verification refuses a different WiFi host key', () => {
     const trustedKey = Buffer.from('usb-tablet-key');
-    const verifyWifiKey = makeExactHostVerifier(fingerprintFromKey(trustedKey));
+    const mismatch = jest.fn();
+    const verifyWifiKey = makeExactHostVerifier(fingerprintFromKey(trustedKey), mismatch);
     expect(verifyWifiKey(trustedKey)).toBe(true);
+    expect(mismatch).not.toHaveBeenCalled();
     expect(verifyWifiKey(Buffer.from('different-lan-host-key'))).toBe(false);
+    expect(mismatch).toHaveBeenCalledWith(fingerprintFromKey(Buffer.from('different-lan-host-key')));
+  });
+
+  it('displays the full unpadded OpenSSH fingerprint', () => {
+    expect(displayFingerprint(fingerprintFromKey(Buffer.from('abc'))))
+      .toBe('SHA256:ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0');
+  });
+
+  it('replaces only the chosen pin on disk and refuses stale approvals', () => {
+    const file = tmpStorePath();
+    initHostKeyStore(file);
+    verifyHostKey('usb', 'original');
+    verifyHostKey('wifi', 'original');
+    expect(rememberVerifiedHostKey('wifi', 'original', 'reviewed')).toBe(true);
+    expect(rememberVerifiedHostKey('wifi', 'original', 'other')).toBe(false);
+    initHostKeyStore(file);
+    expect(getPinnedHostFingerprint('wifi')).toBe('reviewed');
+    expect(getPinnedHostFingerprint('usb')).toBe('original');
+    expect(verifyHostKey('wifi', 'original')).toBe(false);
+  });
+
+  it('preserves the old pin on a failed replacement', () => {
+    const file = tmpStorePath();
+    initHostKeyStore(file);
+    verifyHostKey('wifi', 'original');
+    fs.renameSync(file, file + '.saved');
+    fs.mkdirSync(file);
+    expect(rememberVerifiedHostKey('wifi', 'original', 'reviewed')).toBe(false);
+    expect(getPinnedHostFingerprint('wifi')).toBe('original');
+    expect(fs.readdirSync(path.dirname(file)).some(name => name.endsWith('.tmp'))).toBe(false);
   });
 
   it('copies a USB pin to a WiFi alias only after explicit verification', () => {

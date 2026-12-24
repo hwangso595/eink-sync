@@ -8,6 +8,14 @@
 
 /* ===== Settings Tab ===== */
 
+.eink-sync-confirmation-value {
+  display: block;
+  margin-top: var(--size-4-1);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .remarkable-advanced-toggle {
   cursor: pointer;
   color: var(--text-muted);

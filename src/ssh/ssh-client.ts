@@ -41,6 +41,16 @@ export interface SSHExecutor {
   isConnected(): boolean;
 }
 
+/** Only the host verifier can supply a candidate key for an explicit retry. */
+export class HostKeyMismatchError extends BridgeError {
+  constructor(host: string, readonly presented: string) {
+    super(
+      ErrorCode.SSH_HOST_KEY_MISMATCH,
+      `The SSH key for ${host} differs from the expected key. No password was sent.`,
+    );
+  }
+}
+
 /** Map a low-level ssh2 connection error to an actionable plugin error. */
 export function mapSSHConnectionError(err: Error, config: SSHConfig): BridgeError {
   const msg = err.message.toLowerCase();
@@ -155,6 +165,7 @@ export class ReMarkableSSHClient implements SSHExecutor {
       return;
     }
 
+    let mismatch: HostKeyMismatchError | undefined;
     const connectConfig: ConnectConfig = {
       host: this.config.host,
       port: this.config.port,
@@ -164,7 +175,9 @@ export class ReMarkableSSHClient implements SSHExecutor {
       // Pin the tablet's host key (TOFU) so the root password is never sent to
       // a machine impersonating the tablet. See host-key-store for policy.
       hostVerifier: this.config.expectedHostKeyFingerprint
-        ? makeExactHostVerifier(this.config.expectedHostKeyFingerprint)
+        ? makeExactHostVerifier(this.config.expectedHostKeyFingerprint, (presented) => {
+          mismatch = new HostKeyMismatchError(this.config.host, presented);
+        })
         : makeHostVerifier(this.config.host),
       // reMarkable uses dropbear SSH which has limited algorithm support
       algorithms: {
@@ -208,7 +221,7 @@ export class ReMarkableSSHClient implements SSHExecutor {
       client.on('error', (err: Error) => {
         window.clearTimeout(timeoutId);
         this.connected = false;
-        reject(this.mapSSHError(err));
+        reject(mismatch ?? this.mapSSHError(err));
       });
 
       client.on('close', () => {

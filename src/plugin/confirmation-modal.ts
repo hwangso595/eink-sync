@@ -3,6 +3,7 @@ import { App, Modal, Setting } from 'obsidian';
 export interface ConfirmationOptions {
   title: string;
   message: string;
+  details?: { label: string; value: string }[];
   confirmText: string;
   dangerous?: boolean;
 }
@@ -34,6 +35,11 @@ class ConfirmationModal extends Modal {
 
     for (const paragraph of this.options.message.split('\n\n')) {
       this.contentEl.createEl('p', { text: paragraph });
+    }
+    for (const { label, value } of this.options.details ?? []) {
+      const row = this.contentEl.createEl('p');
+      row.createEl('strong', { text: label });
+      row.createEl('code', { text: value, cls: 'eink-sync-confirmation-value' });
     }
 
     const actions = new Setting(this.contentEl);

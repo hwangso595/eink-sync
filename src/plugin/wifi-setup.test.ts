@@ -1,5 +1,5 @@
 import type { SSHConfig } from '../types/config';
-import type { CommandResult, SSHExecutor } from '../ssh/ssh-client';
+import { HostKeyMismatchError, type CommandResult, type SSHExecutor } from '../ssh/ssh-client';
 import {
   commitUsbConnection,
   enableVerifyAndCommitWifiConnection,
@@ -91,6 +91,7 @@ function dependencies(
       },
       getPinnedFingerprint: (host) => host === '10.11.99.1' ? 'usb-fingerprint' : null,
       rememberAlias,
+      rememberKey: jest.fn(() => true),
     },
   };
 }
@@ -299,6 +300,123 @@ describe('USB-to-WiFi setup', () => {
     expect(settings).toEqual(before);
     expect(persist).toHaveBeenCalledTimes(2);
   });
+});
+
+describe('WiFi key review', () => {
+  const host = BASE_CONFIG.host;
+
+  function reviewFixture() {
+    const settings: MutableConnectionSettings = {
+      tabletIp: host, wifiTabletIp: host, connectionMethod: 'wifi', autoSyncEnabled: true,
+    };
+    const persist = jest.fn(async () => {});
+    const confirm = jest.fn(async (_saved: string, _presented: string) => true);
+    const { deps, rememberAlias } = dependencies({});
+    const pins = new Map([['10.11.99.1', 'usb'], [host, 'old']]);
+    deps.getPinnedFingerprint = address => pins.get(address) ?? null;
+    const saveKey = jest.fn((address: string, previous: string | null, key: string) => {
+      expect(pins.get(address) ?? null).toBe(previous);
+      pins.set(address, key);
+      return true;
+    });
+    deps.rememberKey = saveKey;
+    const attempts: string[] = [];
+    const server = { key: 'new', ping: true, authError: undefined as Error | undefined };
+    deps.createClient = config => {
+      expect(config.method).toBe('wifi');
+      expect(config.host).toBe(host);
+      attempts.push(config.expectedHostKeyFingerprint!);
+      return new FakeClient({
+        connectError: config.expectedHostKeyFingerprint !== server.key
+          ? new HostKeyMismatchError(host, server.key)
+          : server.authError,
+        ping: server.ping,
+      }, []);
+    };
+    const run = () => verifyAndCommitWifiConnection(BASE_CONFIG, settings, host, persist, deps, confirm);
+    return { run, attempts, pins, saveKey, rememberAlias, persist, confirm, settings, server, deps };
+  }
+
+  it('retries only the reviewed key and keeps using it even with an older USB pin', async () => {
+    const f = reviewFixture();
+    await f.run();
+    expect(f.confirm).toHaveBeenCalledWith('old', 'new');
+    expect(f.saveKey).toHaveBeenCalledWith(host, 'old', 'new');
+    expect(f.pins.get('10.11.99.1')).toBe('usb');
+    expect(f.settings.autoSyncEnabled).toBe(true);
+    expect(f.persist).not.toHaveBeenCalled();
+    await f.run();
+    expect(f.attempts).toEqual(['old', 'new', 'new']);
+    expect(f.confirm).toHaveBeenCalledTimes(1);
+    expect(f.rememberAlias).not.toHaveBeenCalled();
+  });
+
+  it('can approve a new WiFi address without replacing the USB identity', async () => {
+    const f = reviewFixture();
+    Object.assign(f.settings, connectionSettings());
+    f.pins.delete(host);
+    await f.run();
+    expect(f.confirm).toHaveBeenCalledWith('usb', 'new');
+    expect(f.saveKey).toHaveBeenCalledWith(host, null, 'new');
+    expect(f.pins.get('10.11.99.1')).toBe('usb');
+    expect(f.settings).toMatchObject({ connectionMethod: 'wifi', tabletIp: host, wifiTabletIp: host });
+    expect(f.persist).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not offer trust when the saved key matches but authentication fails', async () => {
+    const f = reviewFixture();
+    f.server.key = 'old';
+    f.server.authError = new Error('wrong password');
+    await expect(f.run()).rejects.toThrow('wrong password');
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.saveKey).not.toHaveBeenCalled();
+  });
+
+  it('does not prompt or retry without an interactive callback', async () => {
+    const f = reviewFixture();
+    await expect(verifyAndCommitWifiConnection(BASE_CONFIG, f.settings, host, f.persist, f.deps))
+      .rejects.toBeInstanceOf(HostKeyMismatchError);
+    expect(f.attempts).toEqual(['old']);
+    expect(f.saveKey).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old key on cancel and never retries', async () => {
+    const f = reviewFixture();
+    f.confirm.mockResolvedValue(false);
+    await expect(f.run()).rejects.toThrow('Kept the saved SSH key');
+    expect(f.attempts).toEqual(['old']);
+    expect(f.saveKey).not.toHaveBeenCalled();
+    expect(f.persist).not.toHaveBeenCalled();
+  });
+
+  it('aborts a stale dialog if another action changed the pin', async () => {
+    const f = reviewFixture();
+    f.confirm.mockImplementation(async () => {
+      f.pins.set(host, 'other');
+      return true;
+    });
+    await expect(f.run()).rejects.toThrow('Review the key again');
+    expect(f.attempts).toEqual(['old']);
+    expect(f.saveKey).not.toHaveBeenCalled();
+  });
+
+  it.each(['another key', 'login failure', 'failed ping', 'disk error'])(
+    'keeps trust unchanged on %s', async (failure) => {
+      const f = reviewFixture();
+      f.confirm.mockImplementation(async () => {
+        if (failure === 'another key') f.server.key = 'third';
+        if (failure === 'login failure') f.server.authError = new Error('wrong password');
+        if (failure === 'failed ping') f.server.ping = false;
+        if (failure === 'disk error') f.saveKey.mockReturnValue(false);
+        return true;
+      });
+      await expect(f.run()).rejects.toThrow();
+      expect(f.attempts).toEqual(['old', 'new']);
+      expect(f.confirm).toHaveBeenCalledTimes(1);
+      expect(f.pins.get(host)).toBe('old');
+      expect(f.persist).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('manual connection changes', () => {

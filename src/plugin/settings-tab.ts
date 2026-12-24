@@ -287,7 +287,7 @@ export class ReMarkableBridgeSettingTab extends PluginSettingTab {
       .setName(isWifi ? 'Tablet IP address' : 'Manual WiFi address')
       .setDesc(
         isWifi
-          ? 'Check your tablet\'s network settings for the WiFi IP address.'
+          ? 'Check the IP on your tablet. Choose Test & use to review a changed SSH key over WiFi.'
           : 'If USB discovery cannot find the address, enter the IPv4 address shown in the tablet network settings. The plugin verifies SSH and the host key before saving or switching.',
       )
       .addText((text) =>

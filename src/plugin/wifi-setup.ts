@@ -8,10 +8,11 @@
 
 import type { SSHConfig } from '../types/config';
 import { BridgeError, ErrorCode } from '../types/errors';
-import { ReMarkableSSHClient, type SSHExecutor } from '../ssh/ssh-client';
+import { HostKeyMismatchError, ReMarkableSSHClient, type SSHExecutor } from '../ssh/ssh-client';
 import {
   getPinnedHostFingerprint,
   rememberVerifiedHostAlias,
+  rememberVerifiedHostKey,
 } from '../ssh/host-key-store';
 import {
   USB_TABLET_IP,
@@ -41,12 +42,14 @@ export interface WifiSetupDependencies {
   createClient(config: SSHConfig): SSHExecutor;
   getPinnedFingerprint(host: string): string | null;
   rememberAlias(trustedHost: string, verifiedAlias: string): boolean;
+  rememberKey(host: string, previous: string | null, fingerprint: string): boolean;
 }
 
 const DEFAULT_DEPENDENCIES: WifiSetupDependencies = {
   createClient: (config) => new ReMarkableSSHClient(config),
   getPinnedFingerprint: getPinnedHostFingerprint,
   rememberAlias: rememberVerifiedHostAlias,
+  rememberKey: rememberVerifiedHostKey,
 };
 
 /** The connection-related settings changed by a transport handoff. */
@@ -112,7 +115,7 @@ export async function discoverWifiAddress(ssh: SSHExecutor): Promise<string | nu
 
 /**
  * Connect to and ping a WiFi endpoint. When `expectedFingerprint` is supplied,
- * credentials are sent only if it presents the key already seen over USB.
+ * credentials are sent only if the endpoint presents that exact key.
  */
 export async function verifyWifiEndpoint(
   baseConfig: SSHConfig,
@@ -316,27 +319,61 @@ export async function enableVerifyAndCommitWifiConnection(
   return result;
 }
 
-/** Verify a manually supplied/remembered WiFi address before selecting it. */
+type ConfirmWifiKeyChange = (expected: string, presented: string) => Promise<boolean>;
+
+/** Only an interactive WiFi action can offer to trust a changed key. */
 export async function verifyAndCommitWifiConnection(
   baseConfig: SSHConfig,
   settings: MutableConnectionSettings,
   host: string,
   persist: () => Promise<void>,
   dependencies: WifiSetupDependencies = DEFAULT_DEPENDENCIES,
+  confirmChange?: ConfirmWifiKeyChange,
 ): Promise<void> {
   const endpointFingerprint = dependencies.getPinnedFingerprint(host);
   const usbFingerprint = dependencies.getPinnedFingerprint(USB_TABLET_IP);
-  // The authenticated USB identity is authoritative when available. This also
-  // prevents a stale TOFU pin from an earlier failed password attempt from
-  // overriding the exact device key.
-  const expectedFingerprint = usbFingerprint ?? endpointFingerprint ?? undefined;
+  // Sync uses the remembered address's own pin. A USB pin may predate a WiFi
+  // key change, but remains authoritative for a new address and USB handoff.
+  const remembered = host === settings.wifiTabletIp || host === settings.tabletIp;
+  const expectedFingerprint = remembered && endpointFingerprint
+    ? endpointFingerprint
+    : usbFingerprint ?? endpointFingerprint ?? undefined;
 
-  await verifyWifiEndpoint(baseConfig, host, expectedFingerprint, dependencies);
+  const before = snapshotConnection(settings);
+  try {
+    await verifyWifiEndpoint(baseConfig, host, expectedFingerprint, dependencies);
+  } catch (err) {
+    if (!(err instanceof HostKeyMismatchError) || !expectedFingerprint || !confirmChange) throw err;
+    const checkUnchanged = (): void => {
+      if (settings.tabletIp !== before.tabletIp || settings.wifiTabletIp !== before.wifiTabletIp
+        || settings.connectionMethod !== before.connectionMethod
+        || dependencies.getPinnedFingerprint(host) !== endpointFingerprint
+        || dependencies.getPinnedFingerprint(USB_TABLET_IP) !== usbFingerprint) {
+        throw new Error('Connection settings or saved keys changed. Review the key again.');
+      }
+    };
+    const presented = err.presented;
+    checkUnchanged();
+    if (!await confirmChange(expectedFingerprint, presented)) {
+      throw new Error('Kept the saved SSH key.');
+    }
+    // Never forget the old pin or fall back to first use. A second change
+    // fails this one retry before password authentication, without a new prompt.
+    checkUnchanged();
+    await verifyWifiEndpoint(baseConfig, host, presented, dependencies);
+    checkUnchanged();
+    if (!dependencies.rememberKey(host, endpointFingerprint, presented)) {
+      throw new Error('Could not save the new SSH key. Check the plugin folder permissions.');
+    }
+    // Reviewing the current tablet from a warning only changes its key.
+    if (before.connectionMethod === 'wifi' && before.tabletIp === host && before.wifiTabletIp === host) return;
+    return commitVerifiedWifiConnection(settings, host, persist);
+  }
 
   // A new manual address verified against the authenticated USB identity must
   // become a remembered endpoint. Exact verification deliberately does not
   // TOFU-pin by itself.
-  if (usbFingerprint && endpointFingerprint !== usbFingerprint) {
+  if (usbFingerprint && expectedFingerprint === usbFingerprint && endpointFingerprint !== usbFingerprint) {
     if (!dependencies.rememberAlias(USB_TABLET_IP, host)) {
       throw new BridgeError(
         ErrorCode.SSH_COMMAND_FAILED,
